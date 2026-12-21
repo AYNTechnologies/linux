@@ -10,6 +10,8 @@
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_of.h>
 #include <drm/drm_modes.h>
@@ -19,6 +21,7 @@
 
 struct visionox_vtdr6130 {
 	struct drm_panel panel;
+	struct drm_connector *connector;
 	struct mipi_dsi_device *dsi;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
@@ -43,6 +46,8 @@ static const struct regulator_bulk_data visionox_vtdr6130_supplies[] = {
 	{ .supply = "vddio" },
 	{ .supply = "vci" },
 	{ .supply = "vdd" },
+	{ .supply = "disp" },
+	{ .supply = "blvdd" },
 };
 
 static inline struct visionox_vtdr6130 *to_visionox_vtdr6130(struct drm_panel *panel)
@@ -50,14 +55,99 @@ static inline struct visionox_vtdr6130 *to_visionox_vtdr6130(struct drm_panel *p
 	return container_of(panel, struct visionox_vtdr6130, panel);
 }
 
+static const struct drm_display_mode *
+visionox_vtdr6130_get_current_mode(struct visionox_vtdr6130 *ctx)
+{
+	struct drm_connector *connector = ctx->connector;
+	const struct drm_crtc_state *crtc_state;
+	unsigned int i;
+
+	/* Use the default (first) mode if there is no state available yet */
+	if (!connector || !connector->state || !connector->state->crtc)
+		return &ctx->desc->modes[0];
+
+	crtc_state = connector->state->crtc->state;
+
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		if (drm_mode_match(&crtc_state->mode, &ctx->desc->modes[i],
+				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
+			return &ctx->desc->modes[i];
+	}
+
+	return &ctx->desc->modes[0];
+}
+
 static void visionox_vtdr6130_reset(struct visionox_vtdr6130 *ctx)
 {
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(10000, 11000);
+	usleep_range(20000, 21000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(10000, 11000);
+	usleep_range(20000, 21000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(10000, 11000);
+	usleep_range(20000, 21000);
+}
+
+static int ayntec_odin3portal_on(struct visionox_vtdr6130 *ctx)
+{
+	const struct drm_display_mode *mode = visionox_vtdr6130_get_current_mode(ctx);
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	struct drm_dsc_picture_parameter_set pps;
+
+	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x03, 0x01);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x35, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x53, 0x20);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x51, 0x0d, 0x75);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x59, 0x09);
+
+	if (drm_mode_vrefresh(mode) == 120)
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x6c, 0x00);
+	else
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x6c, 0x01);
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x6f, 0x02);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x70,
+					 0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x07, 0x80,
+					 0x04, 0x38, 0x00, 0x08, 0x02, 0x1c, 0x02, 0x1c,
+					 0x02, 0x00, 0x02, 0x0e, 0x00, 0x20, 0x00, 0xbb,
+					 0x00, 0x07, 0x00, 0x0c, 0x0d, 0xb7, 0x0c, 0xb7,
+					 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00,
+					 0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38,
+					 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b,
+					 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+					 0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8,
+					 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xb6,
+					 0x2a, 0xf4, 0x2a, 0xf4, 0x4b, 0x34, 0x63, 0x74,
+					 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x72, 0x00);
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0x80);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x65, 0x0a);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf9, 0xa8);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0x81);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x65, 0x06);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf3, 0x87);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x65, 0x09);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf3, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x65, 0x0a);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf3, 0x10);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x65, 0x10);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf3, 0x10);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xaa, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0x00);
+
+	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 120);
+
+	drm_dsc_pps_payload_pack(&pps, dsi->dsc);
+	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
+	mipi_dsi_msleep(&dsi_ctx, 20);
+
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+
+	return dsi_ctx.accum_err;
 }
 
 static int retroidpocket_rp6_on(struct visionox_vtdr6130 *ctx)
@@ -276,6 +366,58 @@ static int visionox_vtdr6130_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+static const struct drm_display_mode ayntec_odin3portal_modes[] = {
+	{
+		/* 120Hz */
+		.clock = (1080 + 44 + 10 + 100) * (1920 + 18 + 4 + 14) * 120 / 1000,
+		.hdisplay = 1080,
+		.hsync_start = 1080 + 44,
+		.hsync_end = 1080 + 44 + 10,
+		.htotal = 1080 + 44 + 10 + 100,
+		.vdisplay = 1920,
+		.vsync_start = 1920 + 18,
+		.vsync_end = 1920 + 18 + 4,
+		.vtotal = 1920 + 18 + 4 + 14,
+		.width_mm = 87,
+		.height_mm = 155,
+	},
+	{
+		/* 60Hz */
+		.clock = (1080 + 44 + 10 + 100) * (1920 + 1974 + 4 + 14) * 60 / 1000,
+		.hdisplay = 1080,
+		.hsync_start = 1080 + 44,
+		.hsync_end = 1080 + 44 + 10,
+		.htotal = 1080 + 44 + 10 + 100,
+		.vdisplay = 1920,
+		.vsync_start = 1920 + 1974,
+		.vsync_end = 1920 + 1974 + 4,
+		.vtotal = 1920 + 1974 + 4 + 14,
+		.width_mm = 87,
+		.height_mm = 155,
+	},
+};
+
+static struct visionox_vtdr6130_desc ayntec_odin3portal_panel_desc = {
+	.modes = ayntec_odin3portal_modes,
+	.num_modes = ARRAY_SIZE(ayntec_odin3portal_modes),
+	.bpc = 8,
+	.lanes = 4,
+	.format = MIPI_DSI_FMT_RGB888,
+	.mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET |
+		      MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
+	.init_sequence = ayntec_odin3portal_on,
+	.dsc = {
+		.dsc_version_major = 0x1,
+		.dsc_version_minor = 0x1,
+		.slice_height = 12,
+		.slice_width = 540,
+		.slice_count = 2,
+		.bits_per_component = 8,
+		.bits_per_pixel = 8 << 4,
+		.block_pred_enable = true,
+	},
+};
+
 static const struct drm_display_mode retroidpocket_rp6_modes[] = {
 	{
 		.clock = (1080 + 22 + 2 + 16) * (1920 + 16 + 2 + 20) * 120 / 1000,
@@ -355,19 +497,27 @@ static int visionox_vtdr6130_get_modes(struct drm_panel *panel,
 {
 	struct visionox_vtdr6130 *ctx = to_visionox_vtdr6130(panel);
 	struct drm_display_mode *mode;
+	unsigned int i;
 
-	mode = drm_mode_duplicate(connector->dev, ctx->desc->modes);
-	if (!mode)
-		return -ENOMEM;
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		mode = drm_mode_duplicate(connector->dev, &ctx->desc->modes[i]);
+		if (!mode)
+			return -ENOMEM;
 
-	drm_mode_set_name(mode);
+		drm_mode_set_name(mode);
 
-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
-	connector->display_info.width_mm = mode->width_mm;
-	connector->display_info.height_mm = mode->height_mm;
-	drm_mode_probed_add(connector, mode);
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		if (i == 0)
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
 
-	return 1;
+		drm_mode_probed_add(connector, mode);
+	}
+
+	connector->display_info.width_mm = ctx->desc->modes[0].width_mm;
+	connector->display_info.height_mm = ctx->desc->modes[0].height_mm;
+	ctx->connector = connector;
+
+	return ctx->desc->num_modes;
 }
 
 static enum drm_panel_orientation visionox_vtdr6130_get_orientation(struct drm_panel *panel)
@@ -466,6 +616,7 @@ static int visionox_vtdr6130_probe(struct mipi_dsi_device *dsi)
 }
 
 static const struct of_device_id visionox_vtdr6130_of_match[] = {
+	{ .compatible = "ayntec,odin3portal-panel", .data = &ayntec_odin3portal_panel_desc },
 	{ .compatible = "retroidpocket,rp6-panel", .data = &retroidpocket_rp6_panel_desc },
 	{ .compatible = "visionox,vtdr6130", .data = &visionox_vtdr6130_panel_desc },
 	{ /* sentinel */ }
