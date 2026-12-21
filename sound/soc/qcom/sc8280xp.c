@@ -749,6 +749,7 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
 	.dapm_widgets = sc8280xp_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
 	.wcd_jack = true,
+	.mi2s_bclk_enable = true,
 };
 
 static const struct of_device_id snd_sc8280xp_dt_match[] = {
