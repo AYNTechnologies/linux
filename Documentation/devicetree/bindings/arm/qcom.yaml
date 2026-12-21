@@ -1226,6 +1226,13 @@ properties:
 
       - items:
           - enum:
+              - ayntec,odin3
+              - ayntec,odin3portal
+          - const: qcom,cq8725s
+          - const: qcom,sm8750
+
+      - items:
+          - enum:
               - qcom,x1e001de-devkit
           - const: qcom,x1e001de
           - const: qcom,x1e80100
