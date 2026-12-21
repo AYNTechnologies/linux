@@ -9,15 +9,14 @@ title: Visionox VTDR6130 AMOLED DSI Panel
 maintainers:
   - Neil Armstrong <neil.armstrong@linaro.org>
 
-allOf:
-  - $ref: panel-common.yaml#
-
 properties:
   compatible:
     oneOf:
       - const: visionox,vtdr6130
       - items:
-          - const: retroidpocket,rp6-panel
+          - enum:
+              - ayntec,odin3portal-panel
+              - retroidpocket,rp6-panel
           - const: visionox,vtdr6130
 
   reg:
@@ -27,6 +26,8 @@ properties:
   vddio-supply: true
   vci-supply: true
   vdd-supply: true
+  disp-supply: true
+  blvdd-supply: true
   port: true
   reset-gpios: true
   rotation: true
@@ -38,6 +39,23 @@ required:
   - vci-supply
   - reset-gpios
   - port
+
+allOf:
+  - $ref: panel-common.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: ayntec,odin3portal-panel
+    then:
+      required:
+        - vdd-supply
+        - disp-supply
+        - blvdd-supply
+    else:
+      properties:
+        disp-supply: false
+        blvdd-supply: false
 
 additionalProperties: false
 
