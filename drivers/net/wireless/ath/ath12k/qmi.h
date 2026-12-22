@@ -200,6 +200,7 @@ struct wlfw_host_mlo_chip_info_s_v01 {
 
 enum ath12k_qmi_cnss_feature {
 	CNSS_FEATURE_MIN_ENUM_VAL_V01 = INT_MIN,
+	CNSS_WLAN_EN_SUPPORT_V01 = 2,
 	CNSS_QDSS_CFG_MISS_V01 = 3,
 	CNSS_PCIE_PERST_NO_PULL_V01 = 4,
 	CNSS_AUX_UC_SUPPORT_V01 = 6,
