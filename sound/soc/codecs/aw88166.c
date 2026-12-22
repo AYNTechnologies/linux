@@ -1254,10 +1254,37 @@ static int aw88166_stop(struct aw_device *aw_dev)
 	return 0;
 }
 
+static int aw88166_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+{
+	struct aw88166 *aw88166 = snd_soc_component_get_drvdata(dai->component);
+
+	if (mute) {
+		cancel_delayed_work_sync(&aw88166->start_work);
+		guard(mutex)(&aw88166->lock);
+		aw88166_stop(aw88166->aw_pa);
+	} else {
+		guard(mutex)(&aw88166->lock);
+		aw88166_start(aw88166, AW88166_ASYNC_START);
+	}
+
+	return 0;
+}
+
+/*
+ * The PLL locks to BCLK, which some CPU DAIs only start at trigger time.
+ * Unmute on trigger runs after the CPU DAI trigger, so start the PA there.
+ */
+static const struct snd_soc_dai_ops aw88166_dai_ops = {
+	.mute_stream = aw88166_mute_stream,
+	.mute_unmute_on_trigger = true,
+	.no_capture_mute = 1,
+};
+
 static struct snd_soc_dai_driver aw88166_dai[] = {
 	{
 		.name = "aw88166-aif",
 		.id = 1,
+		.ops = &aw88166_dai_ops,
 		.playback = {
 			.stream_name = "Speaker_Playback",
 			.channels_min = 1,
@@ -1636,9 +1663,6 @@ static int aw88166_playback_event(struct snd_soc_dapm_widget *w,
 
 	guard(mutex)(&aw88166->lock);
 	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		aw88166_start(aw88166, AW88166_ASYNC_START);
-		break;
 	case SND_SOC_DAPM_POST_PMD:
 		aw88166_stop(aw88166->aw_pa);
 		break;
@@ -1653,7 +1677,7 @@ static const struct snd_soc_dapm_widget aw88166_dapm_widgets[] = {
 	 /* playback */
 	SND_SOC_DAPM_AIF_IN_E("AIF_RX", "Speaker_Playback", 0, SND_SOC_NOPM, 0, 0,
 					aw88166_playback_event,
-					SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+					SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_OUTPUT("DAC Output"),
 
 	/* capture */
