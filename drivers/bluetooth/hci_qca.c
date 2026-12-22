@@ -22,6 +22,8 @@
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
 #include <linux/device.h>
+#include <linux/elf.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -70,6 +72,30 @@
 #define QCA_CRASHBYTE_PACKET_LEN	1096
 #define QCA_MEMDUMP_BYTE		0xFB
 
+/* Messages to and from the Peripheral subsystem, which owns the UART */
+#define PERI_CMD_PKT			0x31
+#define PERI_EVT_PKT			0x34
+#define PERI_EVT_CLASS			0xF0
+
+#define PERI_OP_DOWNLOAD		0xFFF0
+#define PERI_DOWNLOAD_SEGMENT		0x06
+#define PERI_DOWNLOAD_ARBITRATE		0x08
+#define PERI_OP_GENERIC			0xFFF1
+#define PERI_GENERIC_ACTIVATE		0x00
+#define PERI_GENERIC_RESET		0x03
+
+#define PERI_EV_CMD_STATUS		0x00
+#define PERI_EV_CMD_COMPLETE		0x01
+#define PERI_EV_ACTIVATE_COMPLETE	0x02
+#define PERI_EV_PATCH_COMPLETE		0x03
+
+#define PERI_STATUS_IN_PROGRESS		0x0B
+#define PERI_STATUS_ALREADY_DONE	0x17
+
+#define PERI_SUBSYS_PERI		0
+#define PERI_SUBSYS_BT			1
+#define PERI_SUBSYS_TMEL		3
+
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
@@ -80,6 +106,8 @@ enum qca_flags {
 	QCA_BT_OFF,
 	QCA_ROM_FW,
 	QCA_DEBUGFS_CREATED,
+	QCA_PERI_BAUD_CHANGE,
+	QCA_PERI_SETUP,
 };
 
 enum qca_capabilities {
@@ -163,6 +191,9 @@ struct qca_data {
 	unsigned long flags;
 	struct dentry *debugfs_ibs_dir;
 	struct completion drop_ev_comp;
+	struct completion peri_awake;
+	struct sk_buff_head peri_evt_q;
+	wait_queue_head_t peri_wait_q;
 	wait_queue_head_t suspend_wait_q;
 	enum qca_memdump_states memdump_state;
 	struct mutex hci_memdump_lock;
@@ -590,6 +621,9 @@ static int qca_open(struct hci_uart *hu)
 	skb_queue_head_init(&qca->txq);
 	skb_queue_head_init(&qca->tx_wait_q);
 	skb_queue_head_init(&qca->rx_memdump_q);
+	skb_queue_head_init(&qca->peri_evt_q);
+	init_waitqueue_head(&qca->peri_wait_q);
+	init_completion(&qca->peri_awake);
 	spin_lock_init(&qca->hci_ibs_lock);
 	mutex_init(&qca->hci_memdump_lock);
 	qca->workqueue = alloc_ordered_workqueue("qca_wq", 0);
@@ -731,6 +765,7 @@ static int qca_close(struct hci_uart *hu)
 	skb_queue_purge(&qca->tx_wait_q);
 	skb_queue_purge(&qca->txq);
 	skb_queue_purge(&qca->rx_memdump_q);
+	skb_queue_purge(&qca->peri_evt_q);
 	/*
 	 * Shut the timers down so they can't be rearmed when
 	 * destroy_workqueue() drains pending work which in turn might try
@@ -992,10 +1027,14 @@ static int qca_ibs_wake_ind(struct hci_dev *hdev, struct sk_buff *skb)
 static int qca_ibs_wake_ack(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct qca_data *qca = hu->priv;
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_WAKE_ACK);
 
-	device_woke_up(hu);
+	if (test_bit(QCA_PERI_SETUP, &qca->flags))
+		complete(&qca->peri_awake);
+	else
+		device_woke_up(hu);
 
 	kfree_skb(skb);
 	return 0;
@@ -1273,6 +1312,29 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	.lsize = 0, \
 	.maxlen = HCI_MAX_IBS_SIZE
 
+#define QCA_PERI_EVENT \
+	.type = PERI_EVT_PKT, \
+	.hlen = 3, \
+	.loff = 2, \
+	.lsize = 1, \
+	.maxlen = HCI_MAX_EVENT_SIZE
+
+static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct qca_data *qca = hu->priv;
+
+	if (!test_bit(QCA_PERI_SETUP, &qca->flags)) {
+		kfree_skb(skb);
+		return 0;
+	}
+
+	skb_queue_tail(&qca->peri_evt_q, skb);
+	wake_up(&qca->peri_wait_q);
+
+	return 0;
+}
+
 static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
 	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
@@ -1281,6 +1343,7 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	{ QCA_PERI_EVENT,          .recv = qca_recv_peri_event },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
@@ -1289,6 +1352,9 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
+
+	if (test_bit(QCA_PERI_BAUD_CHANGE, &qca->flags))
+		return count;
 
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
@@ -1345,6 +1411,277 @@ static uint8_t qca_get_baudrate_value(int speed)
 	}
 }
 
+static int peri_wake(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+	int i, err;
+
+	reinit_completion(&qca->peri_awake);
+
+	for (i = 0; i < 10; i++) {
+		err = send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
+		if (err)
+			return err;
+
+		hci_uart_tx_wakeup(hu);
+
+		if (wait_for_completion_timeout(&qca->peri_awake,
+						msecs_to_jiffies(10)))
+			return 0;
+	}
+
+	bt_dev_err(hu->hdev, "Peripheral subsystem does not wake up");
+
+	return -ETIMEDOUT;
+}
+
+static int peri_send(struct hci_uart *hu, u16 opcode, const u8 *param,
+		     u8 param_len, const u8 *data, u8 data_len)
+{
+	struct qca_data *qca = hu->priv;
+	struct sk_buff *skb;
+
+	skb = bt_skb_alloc(5 + param_len + data_len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_put_u8(skb, PERI_CMD_PKT);
+	skb_put_u8(skb, 0);	/* Bluetooth host */
+	put_unaligned_le16(opcode, skb_put(skb, 2));
+	skb_put_u8(skb, param_len + data_len);
+	skb_put_data(skb, param, param_len);
+	skb_put_data(skb, data, data_len);
+
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+
+	return 0;
+}
+
+/* Return the status byte of the next event of type @type or @alt_type */
+static int peri_wait_event(struct hci_uart *hu, u8 type, u8 alt_type)
+{
+	struct qca_data *qca = hu->priv;
+	long timeout = HCI_INIT_TIMEOUT;
+	struct sk_buff *skb;
+	int status;
+
+	while ((timeout = wait_event_timeout(qca->peri_wait_q,
+					     (skb = skb_dequeue(&qca->peri_evt_q)),
+					     timeout))) {
+		const u8 *evt = skb->data;
+
+		status = -EAGAIN;
+		if (skb->len >= 7 && evt[3] == PERI_EVT_CLASS &&
+		    (evt[4] == type || evt[4] == alt_type)) {
+			if (evt[4] != PERI_EV_CMD_COMPLETE)
+				status = evt[5];
+			else if (skb->len >= 9)
+				status = evt[8];
+		}
+
+		kfree_skb(skb);
+		if (status != -EAGAIN)
+			return status;
+	}
+
+	bt_dev_err(hu->hdev, "Peripheral subsystem event 0x%02x timed out", type);
+
+	return -ETIMEDOUT;
+}
+
+static int peri_cmd(struct hci_uart *hu, u16 opcode, const u8 *param, u8 len)
+{
+	int err;
+
+	err = peri_send(hu, opcode, param, len, NULL, 0);
+	if (err)
+		return err;
+
+	return peri_wait_event(hu, PERI_EV_CMD_COMPLETE, PERI_EV_CMD_STATUS);
+}
+
+static void peri_nvm_set_baudrate(u8 *data, size_t size, u8 baudrate)
+{
+	size_t pos = sizeof(struct tlv_type_hdr);
+
+	while (pos + sizeof(struct tlv_type_nvm) <= size) {
+		struct tlv_type_nvm *nvm = (struct tlv_type_nvm *)(data + pos);
+		u16 len = le16_to_cpu(nvm->tag_len);
+
+		pos += sizeof(*nvm) + len;
+		if (pos > size)
+			return;
+
+		if (le16_to_cpu(nvm->tag_id) == EDL_TAG_ID_HCI && len >= 2)
+			nvm->data[1] = baudrate;
+	}
+}
+
+static int peri_download(struct hci_uart *hu, u8 subsys, const char *name,
+			 u8 baudrate)
+{
+	const struct firmware *fw;
+	size_t pos, len, size;
+	bool elf;
+	u8 *data;
+	int ret;
+
+	bt_dev_info(hu->hdev, "QCA Downloading %s", name);
+
+	ret = request_firmware(&fw, name, &hu->hdev->dev);
+	if (ret)
+		return ret;
+
+	size = fw->size;
+	data = kvmemdup(fw->data, size, GFP_KERNEL);
+	release_firmware(fw);
+	if (!data)
+		return -ENOMEM;
+
+	elf = size > SELFMAG && !memcmp(data, ELFMAG, SELFMAG);
+	if (!elf)
+		peri_nvm_set_baudrate(data, size, baudrate);
+
+	for (pos = 0; pos < size; pos += len) {
+		u8 param[] = { PERI_DOWNLOAD_SEGMENT, subsys, 0 };
+
+		len = min_t(size_t, size - pos, MAX_SIZE_PER_TLV_SEGMENT);
+		param[2] = len;
+
+		ret = peri_send(hu, PERI_OP_DOWNLOAD, param, sizeof(param),
+				data + pos, len);
+		if (ret)
+			break;
+
+		/* Only the last segment of an ELF file is acknowledged */
+		if (elf && pos + len < size)
+			continue;
+
+		ret = peri_wait_event(hu, PERI_EV_CMD_COMPLETE,
+				      PERI_EV_CMD_STATUS);
+		if (ret)
+			break;
+	}
+
+	kvfree(data);
+
+	if (ret)
+		bt_dev_err(hu->hdev, "Downloading %s failed (%d)", name, ret);
+
+	return ret > 0 ? -EIO : ret;
+}
+
+static int peri_arbitrate(struct hci_uart *hu, u8 subsys)
+{
+	const u8 cmd[] = { PERI_DOWNLOAD_ARBITRATE, subsys, 0 };
+	int ret;
+
+	ret = peri_cmd(hu, PERI_OP_DOWNLOAD, cmd, sizeof(cmd));
+	bt_dev_info(hu->hdev, "Subsystem %u patch state: %d", subsys, ret);
+
+	return ret;
+}
+
+static int peri_wait_patched(struct hci_uart *hu)
+{
+	int ret;
+
+	ret = peri_wait_event(hu, PERI_EV_PATCH_COMPLETE, PERI_EV_PATCH_COMPLETE);
+
+	return ret > 0 ? -EIO : ret;
+}
+
+static int peri_activate_bt(struct hci_uart *hu)
+{
+	static const u8 cmd[] = { PERI_GENERIC_ACTIVATE, PERI_SUBSYS_BT, 1 };
+	int ret;
+
+	ret = peri_cmd(hu, PERI_OP_GENERIC, cmd, sizeof(cmd));
+	if (ret == PERI_STATUS_ALREADY_DONE)
+		return 0;
+	if (ret)
+		return ret > 0 ? -EIO : ret;
+
+	ret = peri_wait_event(hu, PERI_EV_ACTIVATE_COMPLETE,
+			      PERI_EV_ACTIVATE_COMPLETE);
+
+	return ret < 0 ? ret : 0;
+}
+
+/* Load the firmware of the Peripheral and TME-L subsystems, then start the
+ * Bluetooth core.
+ */
+static int peri_setup(struct hci_uart *hu, u16 rom_ver, u8 baudrate)
+{
+	static const u8 reset[] = { PERI_GENERIC_RESET };
+	struct qca_data *qca = hu->priv;
+	u8 rom = ((rom_ver & 0xf00) >> 4) | (rom_ver & 0xf);
+	char name[32];
+	int ret;
+
+	set_bit(QCA_PERI_SETUP, &qca->flags);
+
+	ret = peri_wake(hu);
+	if (ret)
+		goto out;
+
+	ret = peri_arbitrate(hu, PERI_SUBSYS_PERI);
+	if (!ret) {
+		snprintf(name, sizeof(name), "qca/gngperifw%02x.mbn", rom);
+		ret = peri_download(hu, PERI_SUBSYS_PERI, name, baudrate);
+		if (ret == -ENOENT) {
+			bt_dev_warn(hu->hdev, "%s not found, the chip will not sleep",
+				    name);
+			ret = 0;
+			goto out;
+		}
+		if (ret)
+			goto out;
+
+		snprintf(name, sizeof(name), "qca/gngperinv%02x.bin", rom);
+		ret = peri_download(hu, PERI_SUBSYS_PERI, name, baudrate);
+		if (ret)
+			goto out;
+
+		ret = peri_cmd(hu, PERI_OP_GENERIC, reset, sizeof(reset));
+		if (!ret)
+			ret = peri_wait_patched(hu);
+	} else if (ret == PERI_STATUS_IN_PROGRESS) {
+		ret = peri_wait_patched(hu);
+	} else if (ret == PERI_STATUS_ALREADY_DONE) {
+		ret = 0;
+	}
+	if (ret)
+		goto out;
+
+	ret = peri_wake(hu);
+	if (ret)
+		goto out;
+
+	ret = peri_arbitrate(hu, PERI_SUBSYS_TMEL);
+	if (!ret) {
+		snprintf(name, sizeof(name), "qca/tmel_peach_%02x.elf", rom);
+		ret = peri_download(hu, PERI_SUBSYS_TMEL, name, baudrate);
+		if (!ret)
+			ret = peri_wait_patched(hu);
+	} else if (ret == PERI_STATUS_IN_PROGRESS) {
+		ret = peri_wait_patched(hu);
+	}
+	if (ret < 0 && ret != -ENOENT)
+		goto out;
+
+	ret = peri_activate_bt(hu);
+out:
+	clear_bit(QCA_PERI_SETUP, &qca->flags);
+	skb_queue_purge(&qca->peri_evt_q);
+
+	if (ret)
+		bt_dev_err(hu->hdev, "Peripheral subsystem setup failed (%d)", ret);
+
+	return ret > 0 ? -EIO : ret;
+}
+
 static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
@@ -1390,6 +1727,7 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		usleep_range(1000, 10000);
 		break;
 
@@ -1406,6 +1744,59 @@ static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
 		serdev_device_set_baudrate(hu->serdev, speed);
 	else
 		hci_uart_set_baudrate(hu, speed);
+}
+
+static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
+{
+	struct qca_data *qca = hu->priv;
+	struct sk_buff *skb;
+	u8 cmd[] = { 0x31, 0x00, 0xF1, 0xFF, 0x02, 0x02, 0x00 };
+	int err;
+
+	if (!baudrate)
+		return 0;
+
+	if (!hu->serdev)
+		return -ENODEV;
+
+	cmd[6] = qca_get_baudrate_value(baudrate);
+
+	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_put_data(skb, cmd, sizeof(cmd));
+
+	set_bit(QCA_PERI_BAUD_CHANGE, &qca->flags);
+
+	err = send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
+	if (err) {
+		clear_bit(QCA_PERI_BAUD_CHANGE, &qca->flags);
+		kfree_skb(skb);
+		return err;
+	}
+
+	hci_uart_tx_wakeup(hu);
+	usleep_range(10000, 11000);
+
+	hci_uart_set_flow_control(hu, true);
+
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+
+	while (!skb_queue_empty(&qca->txq))
+		usleep_range(100, 200);
+
+	serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+
+	usleep_range(20000, 21000);
+	host_set_baudrate(hu, baudrate);
+	clear_bit(QCA_PERI_BAUD_CHANGE, &qca->flags);
+	hci_uart_set_flow_control(hu, false);
+
+	msleep(100);
+
+	return 0;
 }
 
 static int qca_send_power_pulse(struct hci_uart *hu, bool on)
@@ -1478,6 +1869,7 @@ static int qca_check_speeds(struct hci_uart *hu)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		if (!qca_get_speed(hu, QCA_INIT_SPEED) &&
 		    !qca_get_speed(hu, QCA_OPER_SPEED))
 			return -EINVAL;
@@ -1522,6 +1914,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_PEACH:
 			hci_uart_set_flow_control(hu, true);
 			break;
 
@@ -1558,6 +1951,7 @@ error:
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_PEACH:
 			hci_uart_set_flow_control(hu, false);
 			break;
 
@@ -1896,6 +2290,7 @@ static int qca_power_on(struct hci_dev *hdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		ret = qca_regulator_init(hu);
 		break;
 
@@ -1995,6 +2390,10 @@ static int qca_setup(struct hci_uart *hu)
 		soc_name = "wcn7850";
 		break;
 
+	case QCA_PEACH:
+		soc_name = "peach";
+		break;
+
 	default:
 		soc_name = "ROME/QCA6390";
 	}
@@ -2019,6 +2418,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		if (qcadev && qcadev->bdaddr_property_broken)
 			hci_set_quirk(hdev, HCI_QUIRK_BDADDR_PROPERTY_BROKEN);
 
@@ -2033,6 +2433,12 @@ retry:
 		qca_set_speed(hu, QCA_INIT_SPEED);
 	}
 
+	if (soc_type == QCA_PEACH) {
+		ret = peri_set_baudrate(hu, qca_get_speed(hu, QCA_OPER_SPEED));
+		if (ret)
+			goto out;
+	}
+
 	/* Setup user speed if needed */
 	speed = qca_get_speed(hu, QCA_OPER_SPEED);
 	if (speed) {
@@ -2041,6 +2447,12 @@ retry:
 			goto out;
 
 		qca_baudrate = qca_get_baudrate_value(speed);
+	}
+
+	if (soc_type == QCA_PEACH) {
+		ret = peri_setup(hu, le16_to_cpu(ver.rom_ver), qca_baudrate);
+		if (ret)
+			goto out;
 	}
 
 	switch (soc_type) {
@@ -2053,6 +2465,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		break;
 
 	default:
@@ -2240,6 +2653,21 @@ static const struct qca_device_data qca_soc_data_wcn6855 __maybe_unused = {
 
 static const struct qca_device_data qca_soc_data_wcn7850 __maybe_unused = {
 	.soc_type = QCA_WCN7850,
+	.vregs = (struct qca_vreg []) {
+		{ "vddio", 5000 },
+		{ "vddaon", 26000 },
+		{ "vdddig", 126000 },
+		{ "vddrfa0p8", 102000 },
+		{ "vddrfa1p2", 257000 },
+		{ "vddrfa1p9", 302000 },
+	},
+	.num_vregs = 6,
+	.capabilities = QCA_CAP_WIDEBAND_SPEECH | QCA_CAP_VALID_LE_STATES |
+			QCA_CAP_HFP_HW_OFFLOAD,
+};
+
+static const struct qca_device_data qca_soc_data_peach __maybe_unused = {
+	.soc_type = QCA_PEACH,
 	.vregs = (struct qca_vreg []) {
 		{ "vddio", 5000 },
 		{ "vddaon", 26000 },
@@ -2471,6 +2899,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		qcadev->bt_power = devm_kzalloc_obj(&serdev->dev,
 						    struct qca_power);
 		if (!qcadev->bt_power)
@@ -2490,6 +2919,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		if (!device_property_present(&serdev->dev, "enable-gpios")) {
 			/*
 			 * Backward compatibility with old DT sources. If the
@@ -2533,7 +2963,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_QCA2066 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850))
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_PEACH))
 			power_ctrl_enabled = false;
 
 		qcadev->sw_ctrl = devm_gpiod_get_optional(&serdev->dev, "swctrl",
@@ -2542,7 +2973,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_QCA2066 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850)) {
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_PEACH)) {
 			dev_err(&serdev->dev, "failed to acquire SW_CTRL gpio\n");
 			return PTR_ERR(qcadev->sw_ctrl);
 		}
@@ -2628,6 +3060,7 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_PEACH:
 		if (power->vregs_on)
 			qca_power_off(&qcadev->serdev_hu);
 		break;
@@ -2830,6 +3263,7 @@ static const struct of_device_id qca_bluetooth_of_match[] = {
 	{ .compatible = "qcom,wcn6750-bt", .data = &qca_soc_data_wcn6750},
 	{ .compatible = "qcom,wcn6855-bt", .data = &qca_soc_data_wcn6855},
 	{ .compatible = "qcom,wcn7850-bt", .data = &qca_soc_data_wcn7850},
+	{ .compatible = "qcom,peach-bt", .data = &qca_soc_data_peach},
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, qca_bluetooth_of_match);
