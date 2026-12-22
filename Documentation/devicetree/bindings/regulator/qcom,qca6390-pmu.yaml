@@ -23,6 +23,7 @@ properties:
           - const: qcom,wcn6750-pmu
 
       - enum:
+          - qcom,peach-pmu
           - qcom,qca6390-pmu
           - qcom,wcn6750-pmu
           - qcom,wcn6855-pmu
@@ -178,6 +179,19 @@ allOf:
       required:
         - vdd-supply
         - vddio-supply
+        - vddaon-supply
+        - vdddig-supply
+        - vddrfa1p2-supply
+        - vddrfa1p8-supply
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,peach-pmu
+    then:
+      required:
+        - vddio-supply
+        - vddio1p2-supply
         - vddaon-supply
         - vdddig-supply
         - vddrfa1p2-supply
