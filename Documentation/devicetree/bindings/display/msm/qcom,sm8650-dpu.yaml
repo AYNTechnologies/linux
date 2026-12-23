@@ -29,14 +29,18 @@ properties:
           - const: qcom,sa8775p-dpu
 
   reg:
+    minItems: 2
     items:
       - description: Address offset and size for mdp register set
       - description: Address offset and size for vbif register set
+      - description: Address offset and size for display RSC register set
 
   reg-names:
+    minItems: 2
     items:
       - const: mdp
       - const: vbif
+      - const: rscc
 
   clocks:
     items:
@@ -60,6 +64,20 @@ required:
   - reg-names
   - clocks
   - clock-names
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: qcom,sm8750-dpu
+    then:
+      properties:
+        reg:
+          maxItems: 2
+        reg-names:
+          maxItems: 2
 
 unevaluatedProperties: false
 
