@@ -106,6 +106,10 @@
 #define PARF_DEBUG_CNT_AUX_CLK_IN_L1SUB_L1	0xc84
 #define PARF_DEBUG_CNT_AUX_CLK_IN_L1SUB_L2	0xc88
 
+/* State manager registers */
+#define SM_OVERRIDE_PWR_CTRL_VAL		0x1040
+#define SM_OVERRIDE_PWR_CTRL_MASK		0x1048
+
 /* PARF_SYS_CTRL register fields */
 #define MAC_PHY_POWERDOWN_IN_P2_D_MUX_EN	BIT(29)
 #define OUTBOUND_BLOCKER_EN			BIT(26)
@@ -2373,6 +2377,21 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	ret = pcie->cfg->ops->get_resources(pcie);
 	if (ret)
 		goto err_pm_runtime_put;
+
+	/* State manager region is optional */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sm");
+	if (res) {
+		void __iomem *sm = devm_ioremap_resource(dev, res);
+
+		if (IS_ERR(sm)) {
+			ret = PTR_ERR(sm);
+			goto err_pm_runtime_put;
+		}
+
+		/* It is unused, but blocks XO shutdown unless overridden */
+		writel(1, sm + SM_OVERRIDE_PWR_CTRL_VAL);
+		writel(1, sm + SM_OVERRIDE_PWR_CTRL_MASK);
+	}
 
 	pp->ops = &qcom_pcie_dw_ops;
 
