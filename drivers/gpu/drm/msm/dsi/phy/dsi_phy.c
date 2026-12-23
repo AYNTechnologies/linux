@@ -710,8 +710,38 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/* Runtime PM keeps the clock prepared, so remove it for system sleep */
+static int dsi_phy_suspend(struct device *dev)
+{
+	int ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		return ret;
+
+	pm_clk_destroy(dev);
+
+	return 0;
+}
+
+static int dsi_phy_resume(struct device *dev)
+{
+	int ret;
+
+	ret = pm_clk_create(dev);
+	if (ret)
+		return ret;
+
+	ret = pm_clk_add(dev, "iface");
+	if (ret)
+		return ret;
+
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops dsi_phy_pm_ops = {
 	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(dsi_phy_suspend, dsi_phy_resume)
 };
 
 static struct platform_driver dsi_phy_platform_driver = {
