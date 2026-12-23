@@ -63,7 +63,11 @@ struct dpu_kms {
 	const struct qcom_ubwc_cfg_data *mdss;
 
 	/* io/register spaces: */
-	void __iomem *mmio, *vbif;
+	void __iomem *mmio, *vbif, *rscc;
+
+	/* AXI port halted, for the display RSC to collapse */
+	bool halted;
+	struct notifier_block power_nb;
 
 	struct regulator *vdd;
 	struct regulator *mmagic;

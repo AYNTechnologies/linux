@@ -11,7 +11,9 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/iopoll.h>
 #include <linux/of_irq.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
@@ -1376,6 +1378,115 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+#define UIDLE_QACTIVE_OVERRIDE		0x7f00c
+#define VBIF_CLKON			0x4
+#define VBIF_AXI_HALT_CTRL		0x208
+#define VBIF_AXI_HALT_STATUS		0x20c
+
+#define RSCC_PWR_CTRL_STATUS		0x2d0
+#define RSCC_COLLAPSED			BIT(12)
+#define RSCC_AOSS_VOTE			0x10e0
+#define RSCC_AOSS_IRQ			0x10f0
+#define RSCC_BW_VOTE			0x1110
+#define RSCC_BW_VOTE_VALID		(BIT(30) | BIT(29))
+#define RSCC_BW_IRQ			0x1180
+#define RSCC_BW_TRIGGER			0x11e0
+#define RSCC_IRQ_CLEAR			0x4
+
+/*
+ * The display RSC only lets the SoC shut down the crystal once it went through
+ * its power collapse. It stays collapsed then, so this is only needed once.
+ */
+static void dpu_kms_axi_halt(struct dpu_kms *dpu_kms)
+{
+	u32 val;
+
+	if (!dpu_kms->rscc ||
+	    readl(dpu_kms->rscc + RSCC_PWR_CTRL_STATUS) & RSCC_COLLAPSED)
+		return;
+
+	/* The halt is only acknowledged with qactive overridden */
+	writel(BIT(31) | BIT(0), dpu_kms->mmio + UIDLE_QACTIVE_OVERRIDE);
+	writel(BIT(0), dpu_kms->vbif + VBIF_CLKON);
+	writel(BIT(0), dpu_kms->vbif + VBIF_AXI_HALT_CTRL);
+	if (readl_poll_timeout(dpu_kms->vbif + VBIF_AXI_HALT_STATUS, val,
+			       val & BIT(0), 10, 4000))
+		DPU_ERROR("AXI port did not halt\n");
+	else
+		dpu_kms->halted = true;
+}
+
+static void dpu_kms_axi_resume(struct dpu_kms *dpu_kms)
+{
+	if (!dpu_kms->rscc)
+		return;
+
+	writel(0, dpu_kms->vbif + VBIF_AXI_HALT_CTRL);
+	writel(0, dpu_kms->mmio + UIDLE_QACTIVE_OVERRIDE);
+	dpu_kms->halted = false;
+}
+
+static int dpu_kms_rscc_vote(struct dpu_kms *dpu_kms, u32 reg, u32 irq, u32 vote)
+{
+	void __iomem *rscc = dpu_kms->rscc;
+	u32 val;
+	int ret;
+
+	writel(1, rscc + irq + RSCC_IRQ_CLEAR);
+	writel(vote, rscc + reg);
+	if (reg == RSCC_BW_VOTE) {
+		writel(1, rscc + RSCC_BW_TRIGGER);
+		udelay(1);
+		writel(0, rscc + RSCC_BW_TRIGGER);
+	}
+	ret = readl_poll_timeout(rscc + irq, val, val, 10, 10000);
+	writel(1, rscc + irq + RSCC_IRQ_CLEAR);
+
+	return ret;
+}
+
+/* The RSC starts with the last vote and finishes when the GDSC is off */
+static int dpu_kms_power_notify(struct notifier_block *nb,
+				unsigned long action, void *data)
+{
+	struct dpu_kms *dpu_kms = container_of(nb, struct dpu_kms, power_nb);
+
+	if (action != GENPD_NOTIFY_PRE_OFF || !dpu_kms->halted)
+		return NOTIFY_OK;
+
+	if (dpu_kms_rscc_vote(dpu_kms, RSCC_AOSS_VOTE, RSCC_AOSS_IRQ, 4) ||
+	    dpu_kms_rscc_vote(dpu_kms, RSCC_AOSS_VOTE, RSCC_AOSS_IRQ, 0) ||
+	    dpu_kms_rscc_vote(dpu_kms, RSCC_BW_VOTE, RSCC_BW_IRQ, RSCC_BW_VOTE_VALID))
+		DPU_ERROR("display RSC vote timed out\n");
+	dpu_kms->halted = false;
+
+	return NOTIFY_OK;
+}
+
+static void dpu_kms_remove_power_nb(void *mdss)
+{
+	dev_pm_genpd_remove_notifier(mdss);
+}
+
+static int dpu_kms_rscc_init(struct dpu_kms *dpu_kms)
+{
+	struct device *dev = &dpu_kms->pdev->dev;
+	int ret;
+
+	dpu_kms->rscc = msm_ioremap_quiet(dpu_kms->pdev, "rscc");
+	if (IS_ERR(dpu_kms->rscc)) {
+		dpu_kms->rscc = NULL;
+		return 0;
+	}
+
+	dpu_kms->power_nb.notifier_call = dpu_kms_power_notify;
+	ret = dev_pm_genpd_add_notifier(dev->parent, &dpu_kms->power_nb);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, dpu_kms_remove_power_nb, dev->parent);
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1419,6 +1530,10 @@ static int dpu_dev_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = dpu_kms_rscc_init(dpu_kms);
+	if (ret)
+		return ret;
+
 	ret = dpu_kms_parse_data_bus_icc_path(dpu_kms);
 	if (ret)
 		return ret;
@@ -1436,6 +1551,8 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	int i;
 	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+
+	dpu_kms_axi_halt(dpu_kms);
 
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
@@ -1460,6 +1577,8 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 		DPU_ERROR("clock enable failed rc:%d\n", rc);
 		return rc;
 	}
+
+	dpu_kms_axi_resume(dpu_kms);
 
 	dpu_vbif_init_memtypes(dpu_kms);
 
