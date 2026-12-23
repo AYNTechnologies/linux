@@ -714,8 +714,13 @@ static void pwm_fan_shutdown(struct platform_device *pdev)
 static int pwm_fan_suspend(struct device *dev)
 {
 	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	int ret;
 
-	return pwm_fan_power_off(ctx, true);
+	ret = pwm_fan_power_off(ctx, true);
+	if (ret)
+		return ret;
+
+	return pwm_fan_switch_power(ctx, false);
 }
 
 static int pwm_fan_resume(struct device *dev)
