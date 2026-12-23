@@ -752,6 +752,53 @@ static void wcd939x_usbss_remove(struct i2c_client *client)
 	typec_mux_put(usbss->codec);
 }
 
+static int wcd939x_usbss_suspend(struct device *dev)
+{
+	struct wcd939x_usbss *usbss = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&usbss->lock);
+
+	/* Only enter standby with nothing connected */
+	if (usbss->mode != TYPEC_STATE_SAFE)
+		return 0;
+
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES |
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES);
+	if (ret)
+		return ret;
+
+	return regmap_set_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+			       WCD_USBSS_USB_SS_CNTL_STANDBY_STATE);
+}
+
+static int wcd939x_usbss_resume(struct device *dev)
+{
+	struct wcd939x_usbss *usbss = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&usbss->lock);
+
+	if (usbss->mode != TYPEC_STATE_SAFE)
+		return 0;
+
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				WCD_USBSS_USB_SS_CNTL_STANDBY_STATE);
+	if (ret)
+		return ret;
+
+	/* Time to get out of standby */
+	usleep_range(10000, 11000);
+
+	return regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+			       WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES |
+			       WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(wcd939x_usbss_pm_ops, wcd939x_usbss_suspend,
+				wcd939x_usbss_resume);
+
 static const struct i2c_device_id wcd939x_usbss_table[] = {
 	{ .name = "wcd9390-usbss" },
 	{ }
@@ -768,6 +815,7 @@ static struct i2c_driver wcd939x_usbss_driver = {
 	.driver = {
 		.name = "wcd939x-usbss",
 		.of_match_table = wcd939x_usbss_of_table,
+		.pm = pm_sleep_ptr(&wcd939x_usbss_pm_ops),
 	},
 	.probe		= wcd939x_usbss_probe,
 	.remove		= wcd939x_usbss_remove,
