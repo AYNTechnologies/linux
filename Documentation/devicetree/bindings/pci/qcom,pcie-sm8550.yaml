@@ -29,7 +29,7 @@ properties:
 
   reg:
     minItems: 5
-    maxItems: 6
+    maxItems: 7
 
   reg-names:
     minItems: 5
@@ -40,6 +40,7 @@ properties:
       - const: atu # ATU address space
       - const: config # PCIe configuration space
       - const: mhi # MHI registers
+      - const: sm # State manager registers
 
   clocks:
     minItems: 7

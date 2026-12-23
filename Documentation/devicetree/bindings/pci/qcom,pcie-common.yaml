@@ -13,11 +13,11 @@ maintainers:
 properties:
   reg:
     minItems: 4
-    maxItems: 6
+    maxItems: 7
 
   reg-names:
     minItems: 4
-    maxItems: 6
+    maxItems: 7
 
   interrupts:
     minItems: 1
