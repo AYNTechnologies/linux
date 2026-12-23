@@ -3443,9 +3443,11 @@
 			mdss_mdp: display-controller@ae01000 {
 				compatible = "qcom,sm8750-dpu";
 				reg = <0x0 0x0ae01000 0x0 0x93000>,
-				      <0x0 0x0aeb0000 0x0 0x3000>;
+				      <0x0 0x0aeb0000 0x0 0x3000>,
+				      <0x0 0x0af20000 0x0 0x2000>;
 				reg-names = "mdp",
-					    "vbif";
+					    "vbif",
+					    "rscc";
 
 				interrupts-extended = <&mdss 0>;
 
