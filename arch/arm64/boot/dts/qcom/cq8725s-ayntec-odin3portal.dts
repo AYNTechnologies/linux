@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Copyright (c) 2026 Teguh Sobirin.
+ */
+
+/dts-v1/;
+
+#include "cq8725s-ayntec-common.dtsi"
+
+&{/} {
+	model = "AYN Odin 3 Portal";
+	compatible = "ayntec,odin3portal", "qcom,cq8725s", "qcom,sm8750";
+};
+
+&display_panel {
+	compatible = "ayntec,odin3portal-panel", "visionox,vtdr6130";
+	rotation = <270>;
+};
+
+&pmih0108_haptics {
+	qcom,vmax-microvolt = <1300000>;
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8750/ayntec/odin3portal/adsp.mbn",
+			"qcom/sm8750/ayntec/odin3portal/adsp_dtb.mbn";
+
+	status = "okay";
+};
+
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8750/ayntec/odin3portal/cdsp.mbn",
+			"qcom/sm8750/ayntec/odin3portal/cdsp_dtb.mbn";
+
+	status = "okay";
+};
+
+&remoteproc_soccp {
+	firmware-name = "qcom/sm8750/ayntec/odin3portal/soccp.mbn";
+
+	status = "okay";
+};
+
+&spk_amp_l {
+	firmware-name = "qcom/sm8750/ayntec/odin3portal/aw883xx_acf.bin";
+};
+
+&spk_amp_r {
+	firmware-name = "qcom/sm8750/ayntec/odin3portal/aw883xx_acf.bin";
+};
+
+&wifi {
+	qcom,calibration-variant = "AYN_Odin3_Portal";
+};
