@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Copyright (c) 2026 Teguh Sobirin.
+ */
+
+/dts-v1/;
+
+#include "cq8725s-ayntec-common.dtsi"
+
+&{/} {
+	model = "AYN Odin 3";
+	compatible = "ayntec,odin3", "qcom,cq8725s", "qcom,sm8750";
+};
+
+&display_panel {
+	compatible = "ayntec,odin3-panel", "chipone,icna3520";
+	rotation = <90>;
+};
+
+&pmih0108_haptics {
+	qcom,vmax-microvolt = <1700000>;
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8750/ayntec/odin3/adsp.mbn",
+			"qcom/sm8750/ayntec/odin3/adsp_dtb.mbn";
+
+	status = "okay";
+};
+
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8750/ayntec/odin3/cdsp.mbn",
+			"qcom/sm8750/ayntec/odin3/cdsp_dtb.mbn";
+
+	status = "okay";
+};
+
+&remoteproc_soccp {
+	firmware-name = "qcom/sm8750/ayntec/odin3/soccp.mbn";
+
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+
+	fingerprint@0 {
+		compatible = "focaltech,ft9362";
+		reg = <0>;
+
+		interrupts-extended = <&tlmm 99 IRQ_TYPE_EDGE_RISING>;
+
+		pinctrl-0 = <&fp_int_default>, <&fp_rst_default>;
+		pinctrl-names = "default";
+
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_LOW>;
+
+		spi-max-frequency = <4000000>;
+
+		vdd-supply = <&vreg_l14b_3p2>;
+	};
+};
+
+&spk_amp_l {
+	firmware-name = "qcom/sm8750/ayntec/odin3/aw883xx_acf.bin";
+};
+
+&spk_amp_r {
+	firmware-name = "qcom/sm8750/ayntec/odin3/aw883xx_acf.bin";
+};
+
+&tlmm {
+	fp_int_default: fp-int-default-state {
+		pins = "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fp_rst_default: fp-rst-default-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+};
+
+/* Also the supply of the fingerprint sensor, which spidev does not handle */
+&vreg_l14b_3p2 {
+	regulator-always-on;
+};
+
+&wifi {
+	qcom,calibration-variant = "AYN_Odin3";
+};
