@@ -679,8 +679,8 @@ static int haptics_start(struct qcom_haptics *h, int effect_id)
 	if (h->active_effect_id != -1)
 		haptics_stop(h, false);
 
-	/* Ignore the play if the length is 0 */
-	if (eff->length_ms == 0)
+	/* The effect was erased in the meantime */
+	if (eff->mode == HAPTICS_MODE_NONE)
 		return 0;
 
 	if (!h->pm_ref_held) {
@@ -717,7 +717,8 @@ static int haptics_start(struct qcom_haptics *h, int effect_id)
 	h->active_effect_id = effect_id;
 	h->active_mode = eff->mode;
 
-	timeout = msecs_to_jiffies(eff->length_ms);
+	/* An effect with a length of 0 plays until it is stopped */
+	timeout = eff->length_ms ? msecs_to_jiffies(eff->length_ms) : MAX_JIFFY_OFFSET;
 	h->stop_timeline = jiffies + timeout;
 	mod_delayed_work(system_percpu_wq, &h->stop_work, timeout);
 
