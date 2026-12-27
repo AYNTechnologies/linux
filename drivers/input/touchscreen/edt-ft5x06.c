@@ -34,6 +34,8 @@
 
 #include <linux/unaligned.h>
 
+#include <drm/drm_panel.h>
+
 #define WORK_REGISTER_THRESHOLD		0x00
 #define WORK_REGISTER_REPORT_RATE	0x08
 #define WORK_REGISTER_GAIN		0x30
@@ -62,6 +64,11 @@
 #define WORK_REGISTER_OPMODE		0x3c
 #define FACTORY_REGISTER_OPMODE		0x01
 #define PMOD_REGISTER_OPMODE		0xa5
+
+#define GESTURE_REGISTER_ENABLE		0xd0
+#define GESTURE_REGISTER_MASK		0xd1
+#define GESTURE_REGISTER_ID		0xd3
+#define GESTURE_DOUBLE_TAP		0x24
 
 #define TOUCH_EVENT_DOWN		0x00
 #define TOUCH_EVENT_UP			0x01
@@ -108,6 +115,8 @@ struct edt_reg_addr {
 struct edt_ft5x06_ts_data {
 	struct i2c_client *client;
 	struct input_dev *input;
+	struct input_dev *wakeup;
+	struct drm_panel_follower panel_follower;
 	struct touchscreen_properties prop;
 	u16 num_x;
 	u16 num_y;
@@ -126,6 +135,8 @@ struct edt_ft5x06_ts_data {
 
 	struct mutex mutex;
 	bool factory_mode;
+	bool panel_off;
+	bool suspended;
 	enum edt_pmode suspend_mode;
 	int threshold;
 	int gain;
@@ -295,6 +306,20 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+static void edt_ft5x06_report_gesture(struct edt_ft5x06_ts_data *tsdata)
+{
+	unsigned int gesture;
+
+	if (regmap_read(tsdata->regmap, GESTURE_REGISTER_ID, &gesture) ||
+	    gesture != GESTURE_DOUBLE_TAP)
+		return;
+
+	input_report_key(tsdata->wakeup, KEY_WAKEUP, 1);
+	input_sync(tsdata->wakeup);
+	input_report_key(tsdata->wakeup, KEY_WAKEUP, 0);
+	input_sync(tsdata->wakeup);
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
@@ -302,6 +327,11 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	u8 rdbuf[63];
 	int i, type, x, y, id;
 	int error;
+
+	if (tsdata->panel_off) {
+		edt_ft5x06_report_gesture(tsdata);
+		goto out;
+	}
 
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
@@ -1113,6 +1143,88 @@ static void edt_ft5x06_disable_regulators(void *arg)
 	regulator_disable(data->iovcc);
 }
 
+static int edt_ft5x06_set_gesture(struct edt_ft5x06_ts_data *tsdata, bool enable)
+{
+	int error;
+
+	error = regmap_write(tsdata->regmap, GESTURE_REGISTER_MASK, 0xff);
+	if (error)
+		return error;
+
+	return regmap_write(tsdata->regmap, GESTURE_REGISTER_ENABLE, enable);
+}
+
+/* Without the panel, the controller only looks for a double tap */
+static int edt_ft5x06_set_panel_off(struct edt_ft5x06_ts_data *tsdata, bool off)
+{
+	int error, i;
+
+	guard(mutex)(&tsdata->mutex);
+
+	if (tsdata->suspended) {
+		tsdata->panel_off = off;
+		return 0;
+	}
+
+	disable_irq(tsdata->client->irq);
+	for (i = 0; i < tsdata->max_support_points; i++) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_inactive(tsdata->input);
+	}
+	input_mt_report_pointer_emulation(tsdata->input, true);
+	input_sync(tsdata->input);
+	tsdata->panel_off = off;
+	error = edt_ft5x06_set_gesture(tsdata, off);
+	enable_irq(tsdata->client->irq);
+
+	return error;
+}
+
+static int edt_ft5x06_panel_enabled(struct drm_panel_follower *follower)
+{
+	return edt_ft5x06_set_panel_off(container_of(follower,
+						     struct edt_ft5x06_ts_data,
+						     panel_follower), false);
+}
+
+static int edt_ft5x06_panel_disabling(struct drm_panel_follower *follower)
+{
+	return edt_ft5x06_set_panel_off(container_of(follower,
+						     struct edt_ft5x06_ts_data,
+						     panel_follower), true);
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
+	.panel_enabled = edt_ft5x06_panel_enabled,
+	.panel_disabling = edt_ft5x06_panel_disabling,
+};
+
+static int edt_ft5x06_follow_panel(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int error;
+
+	/* Userspace does not expect keys from a touchscreen */
+	tsdata->wakeup = devm_input_allocate_device(dev);
+	if (!tsdata->wakeup)
+		return -ENOMEM;
+
+	tsdata->wakeup->name = "FocalTech Touchscreen Wakeup";
+	tsdata->wakeup->id.bustype = BUS_I2C;
+	input_set_capability(tsdata->wakeup, EV_KEY, KEY_WAKEUP);
+
+	error = input_register_device(tsdata->wakeup);
+	if (error)
+		return error;
+
+	tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
+	error = devm_drm_panel_add_follower(dev, &tsdata->panel_follower);
+	if (error)
+		return dev_err_probe(dev, error, "failed to follow the panel\n");
+
+	return 0;
+}
+
 static int edt_ft5x06_ts_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -1324,6 +1436,12 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	if (drm_is_panel_follower(&client->dev)) {
+		error = edt_ft5x06_follow_panel(tsdata);
+		if (error)
+			return error;
+	}
+
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
 	dev_dbg(&client->dev,
@@ -1354,6 +1472,9 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
+
+	guard(mutex)(&tsdata->mutex);
+	tsdata->suspended = true;
 
 	/* Enter hibernate mode. */
 	ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
@@ -1396,6 +1517,8 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
+
+	guard(mutex)(&tsdata->mutex);
 
 	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF) {
 		struct gpio_desc *reset_gpio = tsdata->reset_gpio;
@@ -1443,6 +1566,10 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		usleep_range(5000, 6000);
 		gpiod_set_value_cansleep(wake_gpio, 1);
 	}
+
+	tsdata->suspended = false;
+	if (tsdata->panel_off)
+		edt_ft5x06_set_gesture(tsdata, true);
 
 	return ret;
 }
