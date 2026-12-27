@@ -175,8 +175,8 @@ static const struct drm_display_mode thor_top_modes[] = {
 static struct panel_desc odin2portal_desc = {
 	.modes = odin2portal_modes,
 	.num_modes = ARRAY_SIZE(odin2portal_modes),
-	.width_mm = 160,
-	.height_mm = 89,
+	.width_mm = 89,
+	.height_mm = 160,
 	.bpc = 8,
 	.lanes = 4,
 	.format = MIPI_DSI_FMT_RGB888,
@@ -198,8 +198,8 @@ static struct panel_desc odin2portal_desc = {
 static struct panel_desc thor_top_desc = {
 	.modes = thor_top_modes,
 	.num_modes = ARRAY_SIZE(thor_top_modes),
-	.width_mm = 136,
-	.height_mm = 68,
+	.width_mm = 75,
+	.height_mm = 133,
 	.bpc = 8,
 	.lanes = 4,
 	.format = MIPI_DSI_FMT_RGB888,
@@ -280,6 +280,9 @@ static int icna35xx_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
+
+	connector->display_info.width_mm = pinfo->desc->width_mm;
+	connector->display_info.height_mm = pinfo->desc->height_mm;
 
 	return drm_connector_helper_get_modes_fixed(connector, pinfo->desc->modes);
 }
